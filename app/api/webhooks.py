@@ -9,7 +9,9 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
-WEBHOOK_SECRET = "your-super-secret-webhook-key-2025"
+from app.config import settings
+
+WEBHOOK_SECRET = settings.webhook_secret
 
 @router.get("/test")
 async def test_webhook():

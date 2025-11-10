@@ -15,10 +15,12 @@ JSONRPC_TEMPLATE = lambda method: {
 }
 
 class CouponService:
-    def __init__(self, es_service=None):
-        self.es = es_service or ElasticsearchService()
-        self.index = getattr(settings, "coupon_index", "coupons")
-        self.rpc_endpoint = getattr(settings, "product_endpoint", None)
+    def __init__(self, es_service=None, tenant_id=None, domain_settings=None):
+        self.es = es_service or ElasticsearchService(tenant_id=tenant_id)
+        self.tenant_id = tenant_id or "default"
+        self.index = f"{self.tenant_id}_coupons" if tenant_id else getattr(settings, "coupon_index", "coupons")
+        self.domain_settings = domain_settings
+        self.rpc_endpoint = domain_settings.product_endpoint if domain_settings else getattr(settings, "product_endpoint", None)
     
     async def close(self):
         """Close ES client"""
@@ -31,7 +33,10 @@ class CouponService:
     async def fetch_coupons_from_rpc(self) -> List[Dict[str, Any]]:
         """Fetch coupons via JSON-RPC get_coupons"""
         if not self.rpc_endpoint:
+            print(f"[COUPON_SERVICE] No RPC endpoint configured for tenant {self.tenant_id}")
             return []
+        
+        print(f"[COUPON_SERVICE] Fetching coupons from {self.rpc_endpoint} for tenant {self.tenant_id}")
         async with httpx.AsyncClient(timeout=30.0) as client:
             try:
                 response = await client.post(self.rpc_endpoint, json=JSONRPC_TEMPLATE("get_coupons"),
@@ -39,10 +44,13 @@ class CouponService:
                 if response.status_code == 200:
                     data = response.json()
                     raw = data.get("result", [])
+                    print(f"[COUPON_SERVICE] Fetched {len(raw) if isinstance(raw, list) else 0} coupons for tenant {self.tenant_id}")
                     return raw if isinstance(raw, list) else []
                 else:
+                    print(f"[COUPON_SERVICE] HTTP {response.status_code} from {self.rpc_endpoint}")
                     return []
-            except Exception:
+            except Exception as e:
+                print(f"[COUPON_SERVICE] Error fetching coupons for tenant {self.tenant_id}: {e}")
                 return []
 
     def _normalize(self, raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -68,6 +76,14 @@ class CouponService:
                 # try comma separated
                 val = [x.strip() for x in val.split(",") if x.strip()]
             c[arr] = val
+        # numeric fields
+        for num_field in ("usage_count", "usage_limit", "usage_limit_per_user"):
+            try:
+                c[num_field] = int(c.get(num_field, 0) or 0)
+            except Exception:
+                c[num_field] = 0
+        # apply_to field
+        c["apply_to"] = c.get("apply_to", "cart")
         # parse dates
         def _parse_date(v):
             if v is None:
@@ -94,8 +110,12 @@ class CouponService:
 
     async def upsert_coupons(self, coupons: List[Dict[str, Any]]):
         """Bulk upsert to ES coupons index"""
+        # ensure coupons index exists with mapping (even if no coupons)
+        await self.es.create_coupons_index_if_not_exists(self.index)
+        
         if not coupons:
             return
+        
         actions = []
         for c in coupons:
             doc = self._normalize(c)
@@ -106,9 +126,6 @@ class CouponService:
             actions.append({"index": {"_index": self.index, "_id": doc_id}})
             actions.append(doc)
 
-
-        # ensure coupons index exists with mapping
-        await self.es.create_coupons_index_if_not_exists(self.index)
         # use ES service bulk helper
         await self.es.bulk_index(actions)
 

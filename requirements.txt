@@ -3,7 +3,7 @@ uvicorn[standard]
 sqlalchemy
 psycopg2-binary
 redis
-elasticsearch==7.17.9
+elasticsearch==8.11.0
 requests
 pydantic
 python-multipart
@@ -17,3 +17,4 @@ openai
 
 pytest-asyncio
 pytest
+asyncpg

@@ -11,20 +11,24 @@ except Exception:
 import asyncio
 
 class CouponAgent:
-    def __init__(self):
-        self.coupon_service = CouponService()
-        self.product_service = ProductService()
+    def __init__(self, coupon_service=None, product_service=None):
+        self.coupon_service = coupon_service or CouponService()
+        self.product_service = product_service or ProductService()
         # memory manager / chat history retrieval - adapt to your project
         try:
             self.memory = MemoryManager()
         except Exception:
             self.memory = None
 
-    async def handle_query(self, chat_context: Dict[str, Any], user_query: str, user_email: Optional[str] = None) -> Dict[str, Any]:
+    async def handle_query(self, chat_context: Dict[str, Any], user_query: str, user_email: Optional[str] = None, conversation_history: list = None, memory_context: str = "") -> Dict[str, Any]:
         """
         Main entry point to handle a coupon-related user query.
         """
         query_lower = user_query.lower()
+        
+        # NEW: Check for memory-related queries
+        if any(phrase in query_lower for phrase in ["asked about", "before", "previous", "what coupons did i"]):
+            return await self._handle_memory_query(memory_context, user_query)
         
         # Mode 1: List all coupons
         if any(phrase in query_lower for phrase in ["what coupons", "all coupons", "available coupons", "do you have coupons"]):
@@ -32,7 +36,7 @@ class CouponAgent:
         
         # Mode 2: Check specific coupon eligibility
         if any(phrase in query_lower for phrase in ["which product", "what can use", "eligible for", "apply to"]):
-            coupon_code = self._extract_coupon_code(user_query)
+            coupon_code = await self._extract_coupon_code(user_query)
             if coupon_code:
                 return await self._check_coupon_eligibility(coupon_code)
         
@@ -43,85 +47,6 @@ class CouponAgent:
         # Default: Show applicable coupons for context
         return await self._show_applicable_coupons(chat_context, user_query, user_email)
 
-
-        # compute final prices and build pitches
-        # pitches = []
-        # for coupon in applicable:
-        #     comp = self.coupon_service.compute_final_price(product or {"price": 0.0}, coupon, cart_total)
-        #     # build product presentation
-        #     prod_name = (product.get("name") or "") if product else ""
-        #     prod_image = (product.get("image") or "") if product else ""
-        #     prod_desc = (product.get("short_description") or product.get("description") or "") if product else ""
-        #     prod_link = (product.get("link") or product.get("url") or "")
-        #     pitch_text = self._build_pitch_text(coupon, prod_name, comp, prod_link)
-        #     pitches.append({
-        #         "coupon_code": coupon.get("code"),
-        #         "description": coupon.get("description"),
-        #         "product": {
-        #             "name": prod_name,
-        #             "image": prod_image,
-        #             "status": product.get("status") if product else None,
-        #             "short_description": prod_desc,
-        #             "link": prod_link,
-        #         },
-        #         "original_price": comp["original_price"],
-        #         "final_price": comp["final_price"],
-        #         "savings": comp["savings"],
-        #         "pitch_text": pitch_text,
-        #         "raw_coupon": coupon
-        #     })
-
-
-        pitches = []
-        for coupon in applicable or []:
-            # defensive guard - skip None / non-dict objects
-            if not coupon or not isinstance(coupon, dict):
-                print("[CouponAgent] skipping invalid coupon entry:", coupon)
-                continue
-
-            try:
-                comp = self.coupon_service.compute_final_price(product or {"price": 0.0}, coupon, cart_total)
-            except Exception as e:
-                print(f"[CouponAgent] compute_final_price error for coupon {coupon.get('code') if isinstance(coupon, dict) else coupon}: {e}")
-                continue
-
-            # now safe to access coupon.get(...)
-            prod_name = (product.get("name") or "") if product else ""
-            prod_image = (product.get("image") or "") if product else ""
-            prod_desc = (product.get("short_description") or product.get("description") or "") if product else ""
-            prod_link = (product.get("link") or product.get("url") or "")
-            pitch_text = self._build_pitch_text(coupon, prod_name, comp, prod_link)
-
-            pitches.append({
-                "coupon_code": coupon.get("code"),
-                "description": coupon.get("description"),
-                "product": {
-                    "name": prod_name,
-                    "image": prod_image,
-                    "status": product.get("status") if product else None,
-                    "short_description": prod_desc,
-                    "link": prod_link,
-                },
-                "original_price": comp.get("original_price") if isinstance(comp, dict) else None,
-                "final_price": comp.get("final_price") if isinstance(comp, dict) else None,
-                "savings": comp.get("savings") if isinstance(comp, dict) else 0.0,
-                "pitch_text": pitch_text
-            })
-
-
-
-
-
-        if not coupon:
-            return ""
-        code = coupon.get("code")
-        desc = coupon.get("description") or f"Save ${comp.get('savings', 0)}"
-        
-        if product_name and product_name != "unspecified item":
-            return f"Use coupon {code} on {product_name} — {desc}. Original: ${comp['original_price']}, Final: ${comp['final_price']}, You save: ${comp['savings']}!"
-        else:
-            return f"Use coupon {code} — {desc}. Applies to cart total for additional savings!"
-
     async def _list_all_coupons(self) -> Dict[str, Any]:
         """List all available coupons with their details"""
         try:
@@ -131,7 +56,7 @@ class CouponAgent:
             coupons = [hit["_source"] for hit in result.get("hits", {}).get("hits", [])]
             
             if not coupons:
-                return {"text": "No coupons available right now.", "coupons": []}
+                return {"text": "No coupons are currently available for this store. Please check back later or contact the store for any available promotions.", "coupons": []}
             
             coupon_list = []
             for c in coupons:
@@ -143,7 +68,8 @@ class CouponAgent:
             response = f"Here are all available coupons:\n\n" + "\n".join(coupon_list)
             return {"text": response, "coupons": coupons}
         except Exception as e:
-            return {"text": "Error fetching coupons.", "coupons": []}
+            print(f"[COUPON_AGENT] Error fetching coupons: {e}")
+            return {"text": "No coupons are currently available for this store. Please check back later or contact the store for any available promotions.", "coupons": []}
     
     async def _check_coupon_eligibility(self, coupon_code: str) -> Dict[str, Any]:
         """Check which products are eligible for a specific coupon"""
@@ -181,7 +107,7 @@ class CouponAgent:
     async def _calculate_price_with_coupon(self, chat_context: Dict[str, Any], user_query: str, user_email: Optional[str]) -> Dict[str, Any]:
         """Calculate final price when coupon is applied"""
         # Extract product and coupon from query
-        coupon_code = self._extract_coupon_code(user_query)
+        coupon_code = await self._extract_coupon_code(user_query)
         if not coupon_code:
             return {"text": "Please specify which coupon you'd like to use for the calculation.", "calculation": None}
         
@@ -214,21 +140,25 @@ class CouponAgent:
         except Exception as e:
             return {"text": "Error calculating price.", "calculation": None}
     
-    def _extract_coupon_code(self, query: str) -> Optional[str]:
-        """Extract coupon code from user query"""
-        import re
-        # Look for common coupon patterns (handle spaces and variations)
-        patterns = [
-            r'\b(test10|weekend20|winter50|diwali40|newyear100)\b',
-            r'\b(sale\s*30)\b',  # Handle "sale 30" with optional space
-        ]
-        for pattern in patterns:
-            match = re.search(pattern, query.lower())
-            if match:
-                code = match.group(1)
-                # Keep original spacing as stored in ES
-                return "sale 30" if "sale" in code else code
-        return None
+    async def _extract_coupon_code(self, query: str) -> Optional[str]:
+        """Extract coupon code from user query by checking against available coupons"""
+        try:
+            # Get all available coupon codes from Elasticsearch
+            q = {"query": {"match_all": {}}, "size": 100, "_source": ["code"]}
+            result = await self.coupon_service.es.search(index=self.coupon_service.index, body=q)
+            available_codes = [hit["_source"].get("code", "").lower() for hit in result.get("hits", {}).get("hits", [])]
+            
+            query_lower = query.lower()
+            
+            # Check if any available coupon code appears in the query
+            for code in available_codes:
+                if code and code in query_lower:
+                    return code
+            
+            return None
+        except Exception as e:
+            print(f"Error extracting coupon code: {e}")
+            return None
     
     async def _get_product_from_context(self, chat_context: Dict[str, Any], user_query: str) -> Optional[Dict[str, Any]]:
         """Get product from context or extract from query"""
@@ -251,6 +181,33 @@ class CouponAgent:
                     continue
         
         return None
+    
+    async def _handle_memory_query(self, memory_context: str, user_query: str) -> Dict[str, Any]:
+        """Handle memory-related coupon queries"""
+        if not memory_context:
+            return await self._list_all_coupons()
+        
+        try:
+            # Get all available coupon codes from Elasticsearch
+            q = {"query": {"match_all": {}}, "size": 100, "_source": ["code"]}
+            result = await self.coupon_service.es.search(index=self.coupon_service.index, body=q)
+            available_codes = [hit["_source"].get("code", "") for hit in result.get("hits", {}).get("hits", [])]
+            
+            # Find which available coupons are mentioned in memory
+            memory_lower = memory_context.lower()
+            found_codes = []
+            for code in available_codes:
+                if code and code.lower() in memory_lower:
+                    found_codes.append(code)
+            
+            if found_codes:
+                unique_codes = list(set(found_codes))
+                response = f"Based on your previous conversations, you asked about these coupons: {', '.join(unique_codes)}"
+                return {"text": response, "memory_coupons": unique_codes}
+        except Exception as e:
+            print(f"Error handling memory query: {e}")
+        
+        return await self._list_all_coupons()
     
     async def _show_applicable_coupons(self, chat_context: Dict[str, Any], user_query: str, user_email: Optional[str]) -> Dict[str, Any]:
         """Original functionality - show applicable coupons for context"""

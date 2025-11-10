@@ -8,22 +8,43 @@ class EmbeddingService:
     
     async def get_embedding(self, text: str) -> List[float]:
         """Get embedding from Ollama"""
+        import logging
+        logger = logging.getLogger(__name__)
+        
+        logger.info(f"[EMBEDDING_SERVICE] Getting embedding for text: '{text[:100]}...'")
+        
         async with httpx.AsyncClient(timeout=30.0) as client:
             try:
+                logger.info(f"[EMBEDDING_SERVICE] Calling Ollama at {self.ollama_url}")
+                
                 response = await client.post(
                     f"{self.ollama_url}/api/embeddings",
                     json={
-                        "model": "mxbai-embed-large:335m",
+                        "model": settings.ollama_embedding_model,
                         "prompt": text
                     }
                 )
                 
+                logger.info(f"[EMBEDDING_SERVICE] Ollama response status: {response.status_code}")
+                
                 if response.status_code == 200:
-                    return response.json()["embedding"]
+                    result = response.json()["embedding"]
+                    logger.info(f"[EMBEDDING_SERVICE] Got embedding vector of length: {len(result)}")
+                    
+                    # Check for zero vector
+                    non_zero_count = sum(1 for x in result if abs(x) > 1e-10)
+                    logger.info(f"[EMBEDDING_SERVICE] Non-zero elements: {non_zero_count}/{len(result)}")
+                    
+                    if non_zero_count == 0:
+                        logger.error(f"[EMBEDDING_SERVICE] WARNING: Got zero vector from Ollama!")
+                    
+                    return result
                 else:
-                    print(f"Embedding error: {response.status_code}")
+                    logger.error(f"[EMBEDDING_SERVICE] Ollama error: {response.status_code} - {response.text}")
+                    logger.warning(f"[EMBEDDING_SERVICE] Returning zero vector fallback")
                     return [0.0] * 1024  # Return zero vector as fallback
                     
             except Exception as e:
-                print(f"Embedding exception: {e}")
+                logger.exception(f"[EMBEDDING_SERVICE] Exception getting embedding: {e}")
+                logger.warning(f"[EMBEDDING_SERVICE] Returning zero vector fallback")
                 return [0.0] * 1024

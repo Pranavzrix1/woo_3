@@ -4,10 +4,13 @@ from typing import List, Dict, Any
 from app.config import settings
 
 class ElasticsearchService:
-    def __init__(self):
-        # use configured ES url and default index names from settings where possible
+    def __init__(self, tenant_id: str = None):
         self.es = AsyncElasticsearch([settings.elasticsearch_url])
-        self.index_name = getattr(settings, "product_index", "products")
+        self.tenant_id = tenant_id or "default"
+        # Domain-based index names: wobot_gamer_gd_products
+        self.index_name = f"{self.tenant_id}_products" if tenant_id else settings.product_index
+        self.coupon_index = f"{self.tenant_id}_coupons" if tenant_id else settings.coupon_index
+        self.category_index = f"{self.tenant_id}_categories" if tenant_id else "categories"
 
     async def search(self, index: str = None, body: Dict[str, Any] = None, **kwargs):
         idx = index or self.index_name
@@ -34,7 +37,62 @@ class ElasticsearchService:
                     "image": {"type": "keyword"},
                     "images": {"type": "keyword"},
                     "url": {"type": "keyword"},
-                    "slug": {"type": "keyword"}
+                    "slug": {"type": "keyword"},
+                    "type": {"type": "keyword"},
+                    "regular_price": {"type": "float"},
+                    "sale_price": {"type": "float"},
+                    "price_html": {"type": "text"},
+                    "currency": {"type": "keyword"},
+                    "stock_qty": {"type": "integer"},
+                    "backorders": {"type": "keyword"},
+                    "tags": {"type": "keyword"},
+                    "brands": {"type": "keyword"},
+                    "short_desc": {"type": "text", "analyzer": "standard"},
+                    "permalink": {"type": "keyword"},
+                    "average_rating": {"type": "float"},
+                    "review_count": {"type": "integer"},
+                    "dimensions": {
+                        "type": "object",
+                        "properties": {
+                            "length": {"type": "float"},
+                            "width": {"type": "float"},
+                            "height": {"type": "float"}
+                        }
+                    },
+                    "weight": {"type": "float"},
+                    "shipping_class": {"type": "keyword"},
+                    "featured": {"type": "boolean"},
+                    "variations": {
+                        "type": "nested",
+                        "properties": {
+                            "id": {"type": "integer"},
+                            "sku": {"type": "keyword"},
+                            "price": {"type": "float"},
+                            "regular_price": {"type": "float"},
+                            "sale_price": {"type": "float"},
+                            "stock_status": {"type": "keyword"},
+                            "stock_qty": {"type": "integer"},
+                            "attributes": {
+                                "type": "object",
+                                "properties": {
+                                    "attribute_color": {"type": "keyword"},
+                                    "attribute_sizes": {"type": "keyword"},
+                                    "color": {"type": "keyword"},
+                                    "size": {"type": "keyword"},
+                                    "pa_color": {"type": "keyword"},
+                                    "pa_size": {"type": "keyword"},
+                                    "style": {"type": "keyword"},
+                                    "material": {"type": "keyword"}
+                                },
+                                "dynamic": True
+                            },
+                            "image": {"type": "keyword"},
+                            "permalink": {"type": "keyword"}
+                        }
+                    },
+                    "upsells": {"type": "keyword"},
+                    "cross_sells": {"type": "keyword"},
+                    "related": {"type": "keyword"}
                 }
             }
         }
@@ -60,16 +118,14 @@ class ElasticsearchService:
             }
         }
         try:
-            category_index = "categories"
-            exists = await self.es.indices.exists(index=category_index)
+            exists = await self.es.indices.exists(index=self.category_index)
             if not exists:
-                await self.es.indices.create(index=category_index, body=category_mapping)
-                print(f"Created index: {category_index}")
+                await self.es.indices.create(index=self.category_index, body=category_mapping)
+                print(f"Created index: {self.category_index}")
         except Exception as e:
             print(f"Error creating category index: {e}")
 
     async def index_categories(self, categories: List[Dict[str, Any]]):
-        category_index = "categories"
         for category in categories:
             try:
                 doc = {
@@ -80,12 +136,11 @@ class ElasticsearchService:
                     "count": category.get("count", 0),
                     "parent": category.get("parent", 0)
                 }
-                await self.es.index(index=category_index, id=category.get("id"), body=doc)
+                await self.es.index(index=self.category_index, id=category.get("id"), body=doc)
             except Exception as e:
                 print(f"Error indexing category {category.get('id')}: {e}")
 
     async def search_categories(self, query: str = "", limit: int = 50) -> List[Dict[str, Any]]:
-        category_index = "categories"
         try:
             if not query:
                 search_query = {"query": {"match_all": {}}, "size": limit}
@@ -100,7 +155,7 @@ class ElasticsearchService:
                     },
                     "size": limit
                 }
-            result = await self.es.search(index=category_index, body=search_query)
+            result = await self.es.search(index=self.category_index, body=search_query)
             return [hit["_source"] for hit in result.get("hits", {}).get("hits", [])]
         except Exception as e:
             print(f"Category search error: {e}")
@@ -126,7 +181,28 @@ class ElasticsearchService:
                     "image": product.get("image"),
                     "images": product.get("images", []),
                     "url": product.get("url", ""),
-                    "slug": product.get("slug", "")
+                    "slug": product.get("slug", ""),
+                    "type": product.get("type", "simple"),
+                    "regular_price": product.get("regular_price", 0),
+                    "sale_price": product.get("sale_price", 0),
+                    "price_html": product.get("price_html", ""),
+                    "currency": product.get("currency", "USD"),
+                    "stock_qty": product.get("stock_qty"),
+                    "backorders": product.get("backorders", "no"),
+                    "tags": product.get("tags", []),
+                    "brands": product.get("brands", []),
+                    "short_desc": product.get("short_desc", ""),
+                    "permalink": product.get("permalink", ""),
+                    "average_rating": product.get("average_rating", 0),
+                    "review_count": product.get("review_count", 0),
+                    "dimensions": product.get("dimensions", {}),
+                    "weight": product.get("weight", 0),
+                    "shipping_class": product.get("shipping_class", ""),
+                    "featured": product.get("featured", False),
+                    "variations": product.get("variations", []),
+                    "upsells": product.get("upsells", []),
+                    "cross_sells": product.get("cross_sells", []),
+                    "related": product.get("related", [])
                 }
                 await self.es.index(index=self.index_name, id=product.get("id"), body=doc)
             except Exception as e:
@@ -158,7 +234,13 @@ class ElasticsearchService:
                         "minimum_amount": {"type": "double"},
                         "maximum_amount": {"type": "double"},
                         "active_bool": {"type": "boolean"},
-                        "last_synced_at": {"type": "long"}
+                        "last_synced_at": {"type": "long"},
+                        "usage_count": {"type": "integer"},
+                        "usage_limit": {"type": "integer"},
+                        "usage_limit_per_user": {"type": "integer"},
+                        "exclude_product_ids": {"type": "integer"},
+                        "exclude_product_categories": {"type": "keyword"},
+                        "apply_to": {"type": "keyword"}
                     }
                 }
             }
@@ -169,13 +251,22 @@ class ElasticsearchService:
             raise
 
     async def search_products(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
+        import logging
+        logger = logging.getLogger(__name__)
+        
+        logger.info(f"[ES_SERVICE] search_products: Query='{query}', Limit={limit}")
+        
         try:
             if not query.strip():
+                logger.info(f"[ES_SERVICE] Empty query, using match_all")
                 fallback_query = {"query": {"match_all": {}}, "size": limit}
                 result = await self.es.search(index=self.index_name, body=fallback_query)
-                return [hit["_source"] for hit in result.get("hits", {}).get("hits", [])]
+                products = [hit["_source"] for hit in result.get("hits", {}).get("hits", [])]
+                logger.info(f"[ES_SERVICE] match_all returned {len(products)} products")
+                return products
             
             # Strategy 1: Exact phrase match with high boost
+            logger.info(f"[ES_SERVICE] Strategy 1: Exact phrase match")
             exact_query = {
                 "query": {
                     "bool": {
@@ -191,9 +282,11 @@ class ElasticsearchService:
             }
             result = await self.es.search(index=self.index_name, body=exact_query)
             products = [hit["_source"] for hit in result.get("hits", {}).get("hits", [])]
+            logger.info(f"[ES_SERVICE] Strategy 1 returned {len(products)} products")
             
             # Strategy 2: Wildcard if no exact matches
             if not products:
+                logger.info(f"[ES_SERVICE] Strategy 2: Wildcard search")
                 wildcard_query = {
                     "query": {
                         "bool": {
@@ -209,9 +302,11 @@ class ElasticsearchService:
                 }
                 result = await self.es.search(index=self.index_name, body=wildcard_query)
                 products = [hit["_source"] for hit in result.get("hits", {}).get("hits", [])]
+                logger.info(f"[ES_SERVICE] Strategy 2 returned {len(products)} products")
             
             # Strategy 3: Fuzzy match as last resort
             if not products:
+                logger.info(f"[ES_SERVICE] Strategy 3: Fuzzy search")
                 fuzzy_query = {
                     "query": {
                         "multi_match": {
@@ -225,10 +320,15 @@ class ElasticsearchService:
                 }
                 result = await self.es.search(index=self.index_name, body=fuzzy_query)
                 products = [hit["_source"] for hit in result.get("hits", {}).get("hits", [])]
+                logger.info(f"[ES_SERVICE] Strategy 3 returned {len(products)} products")
+            
+            # Log sample products
+            for i, prod in enumerate(products[:3]):
+                logger.info(f"[ES_SERVICE] Sample product {i+1}: {prod.get('name', 'Unknown')} - ${prod.get('price', 'N/A')}")
             
             return products
         except Exception as e:
-            print(f"Search error: {e}")
+            logger.exception(f"[ES_SERVICE] Search error: {e}")
             return []
 
     async def fetch_relevant_chats(self, user_id: str, query_text: str, k: int = 5) -> List[Dict[str, Any]]:

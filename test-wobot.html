@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Wobot Gamer - AI Product Search Test</title>
+    <style>
+        body { font-family: Arial, sans-serif; padding: 20px; }
+        .info { background: #f0f8ff; padding: 15px; border-radius: 8px; margin: 20px 0; }
+    </style>
+</head>
+<body>
+    <h1>🎮 Wobot Gamer Store</h1>
+    <div class="info">
+        <h3>Testing AI Product Search Widget</h3>
+        <p><strong>Customer Domain:</strong> wobot.gamer.gd</p>
+        <p><strong>Plugin Endpoint:</strong> https://wobot.gamer.gd/wp-json/mcp/v1/rpc</p>
+        <p><strong>Widget Status:</strong> <span id="status">Loading...</span></p>
+    </div>
+    
+    <p>This page simulates the customer's website. The AI widget should:</p>
+    <ul>
+        <li>Auto-detect this domain</li>
+        <li>Connect to your AI service</li>
+        <li>Fetch products from wobot.gamer.gd</li>
+        <li>Show only their products in chat</li>
+    </ul>
+    
+    <p><strong>Click the chat button in bottom-right to test!</strong></p>
+    
+    <!-- Replace YOUR_NGROK_URL with actual ngrok URL -->
+    <script>
+        // Set up test environment
+        window.testDomain = 'wobot.gamer.gd';
+        document.getElementById('status').textContent = 'Widget Loading...';
+        
+        // Load the widget
+        const script = document.createElement('script');
+        script.src = 'https://adelle-resolved-lisha.ngrok-free.dev/static/script.js';
+        script.setAttribute('ngrok-skip-browser-warning', 'true');
+        script.onload = () => {
+            document.getElementById('status').textContent = '✅ Widget Loaded Successfully';
+        };
+        script.onerror = () => {
+            document.getElementById('status').textContent = '❌ Widget Failed to Load';
+        };
+        document.head.appendChild(script);
+    </script>
+</body>
+</html>

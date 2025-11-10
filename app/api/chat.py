@@ -1,8 +1,9 @@
 from fastapi import APIRouter
 from pydantic import BaseModel
 from app.services.intent_handler import IntentHandler
+import json
 
-from typing import Optional
+from typing import Optional, List, Dict
 
 from app.agents.sales_executive_agent import SalesExecutiveAgent
 from app.agents.product_finder_agent import ProductFinderAgent
@@ -12,13 +13,15 @@ from app.agents.multilingual_agent import MultilingualAgent
 
 
 class ChatRequest(BaseModel):
-    user_id: Optional[str] = None
+    site_url: str  # Required - must come from plugin
     message: str
+    user_id: str  # Required - must be provided by plugin
     context: Optional[dict] = None
     last_viewed_product: Optional[dict] = None
     cart: Optional[dict] = None
     user_email: Optional[str] = None
     session_id: Optional[str] = None
+    conversation_history: Optional[List[Dict[str, str]]] = []
 
 
 router = APIRouter()
@@ -27,6 +30,47 @@ router = APIRouter()
 @router.post("")
 @router.post("/")
 async def chat_endpoint(request: ChatRequest):
+    from app.core.domain_manager import TenantRegistry, DomainSettings
+    
+    # Auto-register and validate all domains
+    print(f"Processing request for domain: {request.site_url}")
+    
+    # Check if tenant exists, if not register and index
+    if not await TenantRegistry.tenant_exists(request.site_url):
+        print(f"🆕 New tenant detected: {request.site_url}")
+        
+        # Validate domain has WooCommerce endpoint
+        try:
+            if not await TenantRegistry.validate_domain(request.site_url):
+                return {"error": "Invalid domain - WooCommerce MCP plugin not found"}
+        except Exception as e:
+            print(f"Domain validation failed for {request.site_url}: {e}")
+            return {"error": "Invalid domain - WooCommerce MCP plugin not found"}
+        
+        # Register new tenant
+        await TenantRegistry.register_tenant(request.site_url)
+        print(f"✅ Tenant registered: {request.site_url}")
+        
+        # Trigger immediate product, category, and coupon indexing for new tenant
+        from app.services.service_manager import service_manager
+        product_service = service_manager.get_product_service(request.site_url)
+        coupon_service = service_manager.get_coupon_service(request.site_url)
+        
+        print(f"🔄 Starting full data indexing for: {request.site_url}")
+        try:
+            # Run indexing synchronously for first request to ensure data is available
+            await product_service.fetch_and_index_products()
+            await product_service.fetch_and_index_categories()
+            coupon_count = await coupon_service.refresh_coupons()
+            print(f"✅ Full data indexing completed for: {request.site_url} (products, categories, {coupon_count} coupons)")
+        except Exception as e:
+            print(f"❌ Data indexing failed for {request.site_url}: {e}")
+    else:
+        print(f"✅ Existing tenant: {request.site_url}")
+    
+    # Use tenant-specific services only
+    from app.services.service_manager import service_manager
+    memory_service = service_manager.get_memory_service()
     """
     Main chat endpoint: classify intent, route to appropriate agent.
     If a coupon-related query is detected, it routes to CouponAgent and returns immediately.
@@ -65,15 +109,18 @@ async def chat_endpoint(request: ChatRequest):
 
     # --- coupon routing: check on English query ---
     msg_lower = english_query.lower()
-    coupon_keywords = ("coupon", "discount", "promo", "promocode", "code", "sale", "offer", "voucher")
-    coupon_phrases = ("can i use", "how much will i save", "calculate price", "final price", "use on", "apply to", 
-                     "be applied to", "savings with", "discount for", "final amount", "final cost")
+    coupon_keywords = ("coupon", "promo code", "promocode", "voucher")
+    coupon_phrases = ("can i use coupon", "how much will i save with", "calculate price with", "final price with", "use coupon on", "apply coupon to", 
+                     "be applied to", "savings with coupon", "final amount with", "final cost with")
     is_coupon_query = any(k in msg_lower for k in coupon_keywords) or any(p in msg_lower for p in coupon_phrases)
 
     if is_coupon_query or intent == "coupon":
         try:
             from app.agents.coupon_agent import CouponAgent
-            coupon_agent = CouponAgent()
+            # Get tenant-specific services
+            coupon_service = service_manager.get_coupon_service(request.site_url)
+            product_service = service_manager.get_product_service(request.site_url)
+            coupon_agent = CouponAgent(coupon_service=coupon_service, product_service=product_service)
 
             # Build minimal chat_context from request.context or other fields
             chat_context = {}
@@ -86,8 +133,23 @@ async def chat_endpoint(request: ChatRequest):
 
             user_email = getattr(request, "user_email", None)
 
-            # Let coupon agent handle the query
-            agent_res = await coupon_agent.handle_query(chat_context or {}, request.message, user_email=user_email)
+            # Get chat history and memory context for coupon agent
+            from app.services.database_service import DatabaseService
+            db_service = DatabaseService()
+            chat_history = await db_service.get_chat_history(request.user_id, limit=50)
+            formatted_chat_history = db_service.format_chat_history_for_context(chat_history)
+            
+            memories = await memory_service.get_relevant_memories(request.user_id, english_query, limit=50, site_url=request.site_url)
+            memory_context = "\n".join([f"Memory: {m['content']}" for m in memories]) if memories else ""
+            
+            # Add chat history to context
+            chat_context['chat_history'] = formatted_chat_history
+            
+            # Let coupon agent handle the query with full context
+            agent_res = await coupon_agent.handle_query(chat_context or {}, request.message, 
+                                                      user_email=user_email,
+                                                      conversation_history=request.conversation_history or [],
+                                                      memory_context=memory_context)
 
             # agent_res expected to be {"text": "...", "pitches": [...]}
             response_text = agent_res.get("text") if isinstance(agent_res, dict) else str(agent_res)
@@ -99,6 +161,30 @@ async def chat_endpoint(request: ChatRequest):
             if isinstance(agent_res, dict) and "pitches" in agent_res:
                 result["pitches"] = agent_res.get("pitches")
 
+            # Handle session for coupon queries too
+            try:
+                from app.services.database_service import DatabaseService
+                db_service = DatabaseService()
+                session_id = getattr(request, 'session_id', None)
+                if not session_id:
+                    session_id = await db_service.get_active_session(request.user_id)
+                    if not session_id:
+                        session_id = await db_service.create_or_update_session(request.user_id)
+                
+                stored_session_id = await db_service.store_chat_history(
+                    user_id=request.user_id,
+                    message=request.message,
+                    response=response_text,
+                    intent=intent,
+                    confidence=confidence,
+                    session_id=session_id,
+                    site_url=request.site_url
+                )
+                if stored_session_id:
+                    result["session_id"] = stored_session_id
+            except Exception as e:
+                print(f"Coupon session storage error: {e}")
+            
             # return immediately so later agents don't overwrite
             return result
         except Exception as e:
@@ -106,11 +192,24 @@ async def chat_endpoint(request: ChatRequest):
             print(f"CouponAgent error: {e}")
     # --- end coupon routing override ---
 
-    # AUTO override: check English query for sales intent
-    if intent != "sales_executive":
-        _kw = ("buy", "purchase", "recommend", "suggest", "looking for", "need", "want", "show me", "find me")
-        if any(k in english_query.lower() for k in _kw):
+    # Only override for explicit purchase/recommendation intent
+    if intent == "product_finder":
+        purchase_keywords = ("buy", "purchase", "recommend me", "suggest me", "I want to buy")
+        if any(k in english_query.lower() for k in purchase_keywords):
             intent = "sales_executive"
+    
+    # Get tenant-specific services
+    from app.services.service_manager import service_manager
+    memory_service = service_manager.get_memory_service()
+    
+    # Get tenant-specific chat history and memories
+    from app.services.database_service import DatabaseService
+    db_service = DatabaseService()
+    chat_history = await db_service.get_chat_history(request.user_id, limit=50, site_url=request.site_url)
+    chat_context = db_service.format_chat_history_for_context(chat_history)
+    
+    memories = await memory_service.get_relevant_memories(request.user_id, english_query, limit=50, site_url=request.site_url)
+    memory_context = "\n".join([f"Memory: {m['content']}" for m in memories]) if memories else ""
     
     # Build context for multilingual agent
     context = {
@@ -118,43 +217,119 @@ async def chat_endpoint(request: ChatRequest):
         'session_id': getattr(request, 'session_id', None),
         'last_viewed_product': getattr(request, 'last_viewed_product', None),
         'cart': getattr(request, 'cart', None),
-        'user_email': getattr(request, 'user_email', None)
+        'user_email': getattr(request, 'user_email', None),
+        'conversation_history': request.conversation_history or [],
+        'chat_history': chat_context,
+        'memory_context': memory_context
     }
     
-    # Process through multilingual agent
+    # Process through multilingual agent with tenant-specific services
     try:
+        # Pass site_url to agents for tenant-specific operations
+        context['site_url'] = request.site_url
         ml_result = await multilingual_agent.process(request.message, intent, context)
         
         # Normalize response structure for frontend compatibility
         if isinstance(ml_result, dict) and 'response' in ml_result:
             nested_response = ml_result['response']
-            # If nested response has recommendations, use it directly
-            if isinstance(nested_response, dict) and 'recommendations' in nested_response:
-                result = {
-                    "response": nested_response,
-                    "intent": intent, 
-                    "confidence": confidence
-                }
-                if detected_language != 'en':
-                    result["detected_language"] = detected_language
-                return result
-            else:
-                response = nested_response
+            response = nested_response
         else:
             response = ml_result
 
+        # Store conversation in Database (removed duplicate - using db_service below)
+        
         # Final return with language info
         result = {"response": response, "intent": intent, "confidence": confidence}
         if detected_language != 'en':
             result["detected_language"] = detected_language
+        
+        # Store in local database with session management
+        try:
+            # Get or create session
+            session_id = getattr(request, 'session_id', None)
+            if not session_id:
+                session_id = await db_service.get_active_session(request.user_id, site_url=request.site_url)
+                if not session_id:
+                    session_id = await db_service.create_or_update_session(request.user_id, site_url=request.site_url)
+            
+            print(f"[DEBUG] Storing chat: user_id={request.user_id}, message='{request.message}', response='{str(response)[:100]}...', intent={intent}")
+            
+            # Store chat with proper session linking
+            # Properly serialize response as JSON if it's a dict
+            if isinstance(response, dict):
+                response_str = json.dumps(response)
+            else:
+                response_str = str(response)
+                
+            stored_session_id = await db_service.store_chat_history(
+                user_id=request.user_id,
+                message=request.message,
+                response=response_str,
+                intent=intent,
+                confidence=confidence,
+                session_id=session_id,
+                metadata={"detected_language": detected_language},
+                site_url=request.site_url
+            )
+            
+            print(f"[DEBUG] Chat stored successfully with session_id: {stored_session_id}")
+            
+            # Update session_id in response for frontend
+            if stored_session_id:
+                result["session_id"] = stored_session_id
+                
+        except Exception as e:
+            print(f"Database storage error: {e}")
+            import traceback
+            traceback.print_exc()
+        
         return result
         
     except Exception as e:
         print(f"Multilingual processing error: {e}")
-        # Fallback to English processing
+        # Fallback to English processing with chat history
         from app.agents.general_agent import GeneralAgent
+        from app.services.database_service import DatabaseService
+        
         general_agent = GeneralAgent()
-        response = await general_agent.process(english_query)
+        db_service = DatabaseService()
+        
+        # Get chat history for fallback agent
+        chat_history = await db_service.get_chat_history(request.user_id, limit=50)
+        formatted_chat_history = db_service.format_chat_history_for_context(chat_history)
+        
+        # Pass chat history to general agent
+        response = await general_agent.process(english_query, chat_history=formatted_chat_history)
+        
+        # Store fallback conversation in database
+        try:
+            from app.services.database_service import DatabaseService
+            db_service = DatabaseService()
+            
+            session_id = getattr(request, 'session_id', None)
+            if not session_id:
+                session_id = await db_service.get_active_session(request.user_id)
+                if not session_id:
+                    session_id = await db_service.create_or_update_session(request.user_id)
+            
+            # Properly serialize response as JSON if it's a dict
+            if isinstance(response, dict):
+                response_str = json.dumps(response)
+            else:
+                response_str = str(response)
+                
+            await db_service.store_chat_history(
+                user_id=request.user_id,
+                message=request.message,
+                response=response_str,
+                intent="general",
+                confidence=0.5,
+                session_id=session_id,
+                metadata={"detected_language": detected_language, "fallback": True}
+            )
+        except Exception as db_error:
+            print(f"Fallback database storage error: {db_error}")
+        
         return {"response": response, "intent": "general", "confidence": 0.5}
 
 

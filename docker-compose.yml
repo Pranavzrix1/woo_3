@@ -4,21 +4,32 @@ services:
     ports:
       - "8000:8000"
     depends_on:
-      - postgres
-      - redis
-      - elasticsearch
-      - ollama
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
     environment:
       - DATABASE_URL=postgresql://postgres:password@postgres:5432/aiproducts
       - REDIS_URL=redis://redis:6379
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
       - ELASTICSEARCH_URL=http://elasticsearch:9200
       - OLLAMA_URL=http://ollama:11434
-      - GEMINI_API_KEY=AIzaSyClTVTxyvOfo1AxlIkrXkMj7apIUvPRr78
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+
+      - OPENAI_MODEL=${OPENAI_MODEL}
+      - OLLAMA_EMBEDDING_MODEL=${OLLAMA_EMBEDDING_MODEL}
+      - WEBHOOK_SECRET=${WEBHOOK_SECRET}
+      - COUPON_INDEX=${COUPON_INDEX}
+      - PRODUCT_INDEX=${PRODUCT_INDEX}
+      - COUPON_SYNC_ON_START=${COUPON_SYNC_ON_START}
+
     volumes:
       - ./app:/app/app
       - ./static:/app/static
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    command: ./start.sh
 
   postgres:
     image: postgres:15
@@ -30,14 +41,24 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   redis:
     image: redis:7-alpine
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   elasticsearch:
-    image: docker.elastic.co/elasticsearch/elasticsearch:8.10.0
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
     environment:
       - discovery.type=single-node
       - xpack.security.enabled=false
@@ -47,10 +68,11 @@ services:
     volumes:
       - elasticsearch_data:/usr/share/elasticsearch/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
+      test: ["CMD-SHELL", "curl -f http://localhost:9200/ || exit 1"]
+      interval: 15s
+      timeout: 30s
+      retries: 15
+      start_period: 60s
 
   ollama:
     image: ollama/ollama:latest
@@ -58,8 +80,30 @@ services:
       - "11434:11434"
     volumes:
       - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
 
-  # ---- ngrok service (new) ----
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.11.0
+    ports:
+      - "5601:5601"
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+      - xpack.security.enabled=false
+    depends_on:
+      - app  # Start after app is ready
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:5601/api/status || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+    # ---- ngrok service (new) ----
   ngrok:
     image: ngrok/ngrok:3
     depends_on:
@@ -75,6 +119,8 @@ services:
     ports:
       - "4040:4040"
     restart: unless-stopped
+
+
 
 volumes:
   postgres_data:
